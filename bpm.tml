@@ -1,0 +1,39 @@
+[package]
+name = "tarlib"
+version = "2026.4"
+authors = [ "Assinie", "Jede",]
+license = "MIT OR Apache-2.0"
+edition = "2018"
+cpu = "6502"
+readme = ""
+repository = "https://github.com/orix-software/tarlib"
+documentation = ""
+description = "Extract a .tar archive into a directory (C and asm API)"
+homepage = ""
+buildfolder = "build"
+packagetype = "tgz"
+codetype = "lib"
+templatecode = ""
+pathsrc = "src"
+oricutron_replace_autoboot_run = "True"
+asm_bin_tpl_version = ""
+asm_rom_tpl_version = ""
+orixsdk_version = "2023.3.0"
+default_github_action_version = "2025.4"
+default_generatedoc_version = "2026.4.8"
+orix_minimal_kernel_version = "2023.3"
+orix_run_pre_script = ""
+md2hlp = "yes"
+mike_management = "False"
+lib = "True"
+rom_compatible = "False"
+docsfolder = "mkdocs/docs/"
+enable_publish = "True"
+enable_build = "True"
+web_doc_command = "mkdocs build"
+
+[dependencies]
+
+[dynamiclibs]
+
+[srcfolders]
