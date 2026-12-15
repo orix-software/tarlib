@@ -27,10 +27,10 @@ md2hlp = "yes"
 mike_management = "False"
 lib = "True"
 rom_compatible = "False"
-docsfolder = "mkdocs/docs/"
+docsfolder = "docs/"
 enable_publish = "True"
 enable_build = "True"
-web_doc_command = "mkdocs build"
+web_doc_command = ""
 
 [dependencies]
 
