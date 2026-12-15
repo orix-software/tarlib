@@ -11,10 +11,14 @@
 ; fclose, fseek, unlink, getcwd, print, crlf). Only mkdir -p drives the
 ; CH376 directly (tar_mkdir.s).
 ;
-; The kernel keeps 2 files open per process : the archive and the file
-; being extracted are open at the same time, the kernel switches between
-; them. The archive is closed only around tar_mkdir_p, then reopened and
-; positioned with fseek (its position is kept in 'apos').
+; Two bugs of the kernel 2024.1 (last official release) are avoided here :
+; - XCLOSE always frees the first file slot of the process, so closing a
+;   second file leaks a slot (fixed in kernel develop, 2025-11). Only one
+;   file is open at a time, like untar does : the archive and the extracted
+;   file are closed and reopened for each block.
+; - XOPEN frees the wrong pointer when the file does not exist (O_RDONLY).
+;   The existence of a file is never tested with an fopen that can fail.
+; After each reopen, the files are positioned with fseek ('apos' and 'opos').
 ;----------------------------------------------------------------------
 
 .feature string_escapes
@@ -58,14 +62,18 @@ BLOCK_SIZE      = 512
 tar_archive:    .addr   $0000       ; Ptr to the name of the archive
 tar_destdir:    .addr   $0000       ; Ptr to the destination directory ($0000 : cwd)
 
-.segment "BSS"
+; In DATA and not in BSS : Orix only allocates the size of the file + 256 bytes, so a big BSS is
+; outside of the memory of the program and the kernel writes its own mallocs (file pointers) in it
+.segment "DATA"
 buf:            .res    BLOCK_SIZE  ; Header / data block
 path:           .res    MAX_PATH    ; Path of the current entry (work buffer)
 base:           .res    MAX_PATH    ; Absolute destination directory
 lastdir:        .res    MAX_PATH    ; Last directory created (avoid closing the archive)
 afd:            .res    2           ; Archive fd
+afd_open:       .res    1           ; $00 : archive closed
 ofd:            .res    2           ; Extracted file fd
 apos:           .res    4           ; Position in the archive
+opos:           .res    4           ; Position in the extracted file
 remain:         .res    4           ; Bytes of the current entry still to read
 nbytes:         .res    2           ; Bytes to write for the current block
 flags:          .res    1
@@ -106,6 +114,7 @@ str_exists:     .asciiz " : exists, skipped"
     lda     #TAR_OK
     sta     result
     sta     ofd_open
+    sta     afd_open
     sta     apos
     sta     apos+1
     sta     apos+2
@@ -142,15 +151,18 @@ str_exists:     .asciiz " : exists, skipped"
     sta     lastdir,x
     bne     @copy
 
-    jsr     archive_open
-    bcc     next_entry
-    lda     #TAR_ERR_OPEN
+    beq     next_entry              ; Always
+
 return:
     ldx     #$00
     cmp     #$00
     rts
 
 next_entry:
+    jsr     archive_ready
+    bcc     @archive_ready
+    jmp     return_error
+@archive_ready:
     jsr     read_block
     bcc     @read_ok
     ; Nothing read : end of the archive without the 2 empty blocks
@@ -241,17 +253,20 @@ entry_file:
     jmp     return_error
 
 @parent_ok:
-    ; Does the file exist ?
-    fopen   path, O_RDONLY
-    cmp     #$FF
-    bne     @exists
-    cpx     #$FF
-    beq     @create
+    ; From here the archive is closed : see the note at the top of the file
+    jsr     archive_close
 
-@exists:
-    sta     ofd
-    stx     ofd+1
-    fclose  (ofd)
+    ; Open or create the file, then read one byte to know if it had a content
+    ; (an existing empty file is handled like a new one, nothing is lost).
+    ; O_CREAT : this fopen does not fail when the file is missing.
+    fopen   path, O_CREAT|O_RDONLY
+    jsr     set_ofd
+    bcs     @create_error
+    fread   buf, 1, 1, ofd
+    sta     nbytes
+    jsr     ofd_close
+    lda     nbytes
+    beq     @created
 
     lda     flags
     and     #TAR_OVERWRITE
@@ -271,33 +286,42 @@ entry_file:
 @overwrite:
     unlink  path
 
-@create:
     fopen   path, O_CREAT|O_WRONLY
-    cmp     #$FF
-    bne     @created
-    cpx     #$FF
-    bne     @created
+    jsr     set_ofd
+    bcc     @recreated
+@create_error:
     lda     #TAR_ERR_CREATE
     jmp     return_error
+@recreated:
+    jsr     ofd_close
 
 @created:
-    sta     ofd
-    stx     ofd+1
-    lda     #$01
-    sta     ofd_open
+    lda     #$00
+    sta     opos
+    sta     opos+1
+    sta     opos+2
+    sta     opos+3
 
 @copy_loop:
     lda     remain
     ora     remain+1
     ora     remain+2
     ora     remain+3
-    beq     @copy_end
+    bne     @copy_block
+    jmp     next_entry
 
+@copy_block:
+    jsr     archive_ready
+    bcc     @copy_read
+    jmp     return_error
+@copy_read:
     jsr     read_block
     bcc     @copy_read_ok
     jmp     error_read
 
 @copy_read_ok:
+    jsr     archive_close
+
     ; nbytes = min(remain, 512)
     lda     remain+3
     ora     remain+2
@@ -317,12 +341,42 @@ entry_file:
     sta     nbytes+1
 
 @write:
+    ; Append the block
+    fopen   path, O_WRONLY
+    jsr     set_ofd
+    bcs     @write_error
+
+    fseek   ofd, opos, #SEEK_SET
+    cmp     #$00                    ; EOK
+    bne     @write_error
+
     fwrite  buf, (nbytes), 1, ofd
     cmp     nbytes
     bne     @write_error
     cpx     nbytes+1
-    bne     @write_error
+    beq     @written
 
+@write_error:
+    lda     #TAR_ERR_WRITE
+    jmp     return_error
+
+@written:
+    jsr     ofd_close
+
+    ; opos += nbytes
+    clc
+    lda     opos
+    adc     nbytes
+    sta     opos
+    lda     opos+1
+    adc     nbytes+1
+    sta     opos+1
+    bcc     @remain
+    inc     opos+2
+    bne     @remain
+    inc     opos+3
+
+@remain:
     ; remain -= nbytes
     sec
     lda     remain
@@ -338,16 +392,6 @@ entry_file:
     sbc     #$00
     sta     remain+3
     jmp     @copy_loop
-
-@write_error:
-    lda     #TAR_ERR_WRITE
-    jmp     return_error
-
-@copy_end:
-    fclose  (ofd)
-    lda     #$00
-    sta     ofd_open
-    jmp     next_entry
 
 ;----------------------------------------------------------------------
 ; Errors : close the files and return the code
@@ -365,13 +409,43 @@ error_read:
 
 return_error:
     sta     result
-    lda     ofd_open
-    beq     @close_archive
-    fclose  (ofd)
-@close_archive:
+    jsr     ofd_close
     jsr     archive_close
     lda     result
     jmp     return
+.endproc
+
+;----------------------------------------------------------------------
+; Store the result of fopen in ofd
+; In : AX = result of fopen
+; Out: C=0 Ok, C=1 fopen failed
+;----------------------------------------------------------------------
+.proc set_ofd
+    cmp     #$FF
+    bne     @ok
+    cpx     #$FF
+    beq     @end                    ; C=1
+@ok:
+    sta     ofd
+    stx     ofd+1
+    lda     #$01
+    sta     ofd_open
+    clc
+@end:
+    rts
+.endproc
+
+;----------------------------------------------------------------------
+; Close the extracted file if it's open
+;----------------------------------------------------------------------
+.proc ofd_close
+    lda     ofd_open
+    beq     @end
+    fclose  (ofd)
+    lda     #$00
+    sta     ofd_open
+@end:
+    rts
 .endproc
 
 ;----------------------------------------------------------------------
@@ -402,26 +476,38 @@ return_error:
     sec
     rts
 @ok:
+    lda     #$01
+    sta     afd_open
     clc
     rts
 .endproc
 
 ;----------------------------------------------------------------------
-; Close the archive
+; Close the archive if it's open
 ;----------------------------------------------------------------------
 .proc archive_close
+    lda     afd_open
+    beq     @end
     fclose  (afd)
+    lda     #$00
+    sta     afd_open
+@end:
     rts
 .endproc
 
 ;----------------------------------------------------------------------
-; Reopen the archive and go back to 'apos'
+; If the archive is closed, reopen it and go back to 'apos'
 ; Out: C=0 Ok, C=1 error (A = error code)
 ;----------------------------------------------------------------------
-.proc archive_reopen
+.proc archive_ready
+    lda     afd_open
+    bne     @ok
     jsr     archive_open
     bcc     seek
     lda     #TAR_ERR_OPEN
+    rts
+@ok:
+    clc
     rts
 .endproc
 
@@ -518,6 +604,9 @@ return_error:
     sta     remain+2
     sta     remain+3
 
+    ; If the archive is closed, archive_ready will do the seek
+    lda     afd_open
+    beq     @end
     jmp     seek
 
 @end:
@@ -569,7 +658,7 @@ return_error:
 
 ;----------------------------------------------------------------------
 ; Create a directory (mkdir -p path) if it's not the last one created.
-; The archive is closed during the creation, then reopened.
+; The archive is closed before the creation (archive_ready reopens it).
 ; In : path
 ; Out: C=0 Ok, C=1 error (A = error code)
 ;----------------------------------------------------------------------
@@ -601,11 +690,10 @@ return_error:
     sta     lastdir,x
     bne     @copy
 
-    jmp     archive_reopen
+    clc
+    rts
 
 @error:
-    ; Reopen the archive to close it in return_error
-    jsr     archive_reopen
     lda     #TAR_ERR_MKDIR
     sec
     rts
