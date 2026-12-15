@@ -62,7 +62,9 @@ BLOCK_SIZE      = 512
 tar_archive:    .addr   $0000       ; Ptr to the name of the archive
 tar_destdir:    .addr   $0000       ; Ptr to the destination directory ($0000 : cwd)
 
-.segment "BSS"
+; In DATA and not in BSS : Orix only allocates the size of the file + 256 bytes, so a big BSS is
+; outside of the memory of the program and the kernel writes its own mallocs (file pointers) in it
+.segment "DATA"
 buf:            .res    BLOCK_SIZE  ; Header / data block
 path:           .res    MAX_PATH    ; Path of the current entry (work buffer)
 base:           .res    MAX_PATH    ; Absolute destination directory

@@ -1,11 +1,4 @@
 #! /bin/submit
 touch started
-untart /test1.tar /out
-untart /test2.tar /out
-untart /test1.tar /ovw
-untart /test2.tar /ovw o
-cd /out
-untart /test1.tar rel
-cd /
-untart /test3.tar /out
-touch stopped
+cd /bin
+untart unittest

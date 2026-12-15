@@ -32,6 +32,11 @@ done
 S1=$FX/src1/tstdir
 S2=$FX/src2/tstdir
 
+if [ -e "$SD/BADRET" ]; then
+    echo "KO  wrong return code of untar() : see the screen of Oricutron"
+    ERR=1
+fi
+
 echo "== Extraction (GNU format, absolute destination)"
 check_tree "$S1" "$SD/OUT/TSTDIR"
 
@@ -45,7 +50,7 @@ check "$S2/new.txt" "$SD/OVW/TSTDIR/NEW.TXT"
 check "$S1/big.bin" "$SD/OVW/TSTDIR/BIG.BIN"
 
 echo "== Relative destination"
-check_tree "$S1" "$SD/OUT/REL/TSTDIR"
+check_tree "$S1" "$SD/BIN/REL/TSTDIR"
 
 echo "== 20 files and a file > 64 KB"
 for f in "$FX"/src3/many/*; do

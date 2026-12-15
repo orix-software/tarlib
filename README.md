@@ -86,3 +86,6 @@ tests/untartest/build.sh      # test binary tests/build/untart : untart file.tar
 `.github/workflows/main.yml` (from socket-lib) builds the lib with bpm, builds `untart`,
 runs `tests/run.sub` in Oricutron (docker-unit-test roms, xvfb) and checks the extracted
 files with `tests/unit-tests/verify.sh`, then publishes the package with bpm.
+
+All the tests run in one process (`untart unittest`) : the kernel 2024.1 crashes, depending on the size
+of the binary, when `submit` starts several programs. It works with the kernels 2025.X.
