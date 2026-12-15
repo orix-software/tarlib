@@ -180,6 +180,9 @@ jobs:
           # The last command of install.sh (xvfb-run /root/oricutron) is for the docker image only
           # and fails here : ignore its status, then check what we need
           (cd docker-unit-test && bash install.sh ${GITHUB_WORKSPACE}) || echo "install.sh returned an error (expected : /root/oricutron)"
+          # install.sh overwrites submit 1.3 with the official 1.2, which hangs after a few commands
+          # (even with "cd" only) : put back the version of docker-unit-test
+          cp docker-unit-test/SDCARD/BIN/SUBMIT ${ORICUTRON}/sdcard/BIN/SUBMIT
           test -x ${ORICUTRON}/xvfb.sh
           test -f ${ORICUTRON}/sdcard/BIN/SUBMIT
           mkdir -p ${ORICUTRON}/sdcard/ETC
