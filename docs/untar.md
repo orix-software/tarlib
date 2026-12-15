@@ -13,7 +13,7 @@
 ## DESCRIPTION
 **untar** extracts the files and directories of **tarfile** into **destdir**.
 **destdir** is created if it does not exist. NULL or "" means the current directory.
-Existing files are kept (skipped) unless TAR_OVERWRITE is set.
+Existing files are kept (skipped) unless TAR_OVERWRITE is set. An existing empty file is handled like a missing one.
 ustar (POSIX) and GNU archives are accepted. Leading "./" and "/" in names are removed.
 
 ## OPTIONS

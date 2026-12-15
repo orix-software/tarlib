@@ -185,7 +185,7 @@ jobs:
           mkdir -p ${ORICUTRON}/sdcard/ETC
           # Upper case : the kernel looks for /BIN/UNTART and the runner filesystem is case sensitive
           cp tests/build/untart ${ORICUTRON}/sdcard/BIN/UNTART
-          cp ${RUNNER_TEMP}/fixtures/TEST1.TAR ${RUNNER_TEMP}/fixtures/TEST2.TAR ${ORICUTRON}/sdcard/
+          cp ${RUNNER_TEMP}/fixtures/*.TAR ${ORICUTRON}/sdcard/
           cp tests/run.sub ${ORICUTRON}/sdcard/ETC/AUTOBOOT
           cd ${ORICUTRON}
           echo "Start Oricutron"

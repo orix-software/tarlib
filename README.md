@@ -59,17 +59,20 @@ Link with `tarlib.lib` : `cl65 -ttelestrat -I tarlib/src/include prog.c tarlib.l
 - Full destination path : 48 chars max (kernel limit), names in 8.3 format (CH376).
 - Dates and permissions are not kept.
 - Names containing `..` are not filtered : only extract trusted archives.
-- Needs a kernel with 2 files open per process (Orix 2023.3 or later).
+- An existing empty file is handled like a missing one : it is filled, without `TAR_WARN_EXISTS`.
+- Tested with the kernels 2024.1 and 2025.X.
 
 ## How it works
 
 - Kernel calls go through the orix-sdk macros (`fopen`, `fread`, `fwrite`, `fclose`,
   `fseek`, `unlink`, `getcwd`, `print`).
-- The archive and the extracted file are open at the same time : the kernel switches between them.
+- Only one file is open at a time : the archive and the extracted file are closed and reopened
+  for each 512 bytes block. The kernel 2024.1 leaks a file slot when a second file is closed.
+- The existence of a file is tested with `fopen` + `O_CREAT` and a one byte `fread` : in the
+  kernel 2024.1 an `fopen` (`O_RDONLY`) on a missing file leaks memory.
 - `mkdir -p` drives the CH376 directly (`src/tar_mkdir.s`) because `XMKDIR` does not handle
-  absolute paths nor several levels. The archive is closed around it, then reopened and
-  positioned with `fseek`. The last directory created is remembered to avoid this when
-  several files go in the same directory.
+  absolute paths nor several levels. The archive is closed before it. The last directory
+  created is remembered to avoid this when several files go in the same directory.
 
 ## Build
 

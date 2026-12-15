@@ -34,6 +34,7 @@
  *
  * Limits : regular files ('0') and directories ('5') only, other entries are skipped.
  *          Full destination path <= 48 chars, names in 8.3 format (CH376).
+ *          An existing empty file is handled like a missing one.
  *          Dates and permissions are not kept.
  */
 unsigned char __fastcall__ untar(const char *tarfile, const char *destdir, unsigned char flags);

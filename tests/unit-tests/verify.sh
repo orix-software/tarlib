@@ -47,6 +47,11 @@ check "$S1/big.bin" "$SD/OVW/TSTDIR/BIG.BIN"
 echo "== Relative destination"
 check_tree "$S1" "$SD/OUT/REL/TSTDIR"
 
+echo "== 20 files and a file > 64 KB"
+for f in "$FX"/src3/many/*; do
+    check "$f" "$SD/OUT/MANY/$(basename "$f" | tr a-z A-Z)"
+done
+
 if [ $ERR -ne 0 ]; then
     echo "Unit tests FAILED"
     exit 1
