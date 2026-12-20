@@ -21,6 +21,7 @@
 #define TAR_ERR_WRITE   6    /* Write error (disk full ?) */
 #define TAR_ERR_READ    7    /* Truncated archive or seek error */
 #define TAR_WARN_EXISTS 8    /* Extracted, but some existing files were skipped (no TAR_OVERWRITE) */
+#define TAR_ERR_MEMORY  9    /* Out of memory */
 
 /*
  * Extract the archive 'tarfile' into the directory 'destdir'.
