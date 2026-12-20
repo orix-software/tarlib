@@ -1,6 +1,6 @@
 [package]
 name = "tarlib"
-version = "2026.4"
+version = "2027.1"
 authors = [ "Assinie", "Jede",]
 license = "MIT OR Apache-2.0"
 edition = "2018"
@@ -26,7 +26,7 @@ orix_run_pre_script = ""
 md2hlp = "yes"
 mike_management = "False"
 lib = "True"
-rom_compatible = "False"
+rom_compatible = "True"
 docsfolder = "docs/"
 enable_publish = "True"
 enable_build = "True"

@@ -19,27 +19,30 @@
 ; - XOPEN frees the wrong pointer when the file does not exist (O_RDONLY).
 ;   The existence of a file is never tested with an fopen that can fail.
 ; After each reopen, the files are positioned with fseek ('apos' and 'opos').
+;
+; The library can be in a ROM : nothing is written in CODE, RODATA, DATA or BSS.
+; - The buffers are in one block of BLOCK_LENGTH bytes : XMALLOC at the beginning of
+;   tar_extract, XFREE at its end.
+; - The variables are in the zero page of cc65 : c_sp and regbank are restored at the end.
+;   sreg, regsave, ptr1-4 and tmp1-4 are modified, like in any function called from C.
 ;----------------------------------------------------------------------
 
 .feature string_escapes
+.macpack longbranch
 
 .include "telestrat.inc"
+.include "zeropage.inc"
 .include "fcntl.inc"
 .include "stdio.inc"                ; SEEK_SET
-.include "zeropage.inc"
 
 .include "SDK.mac"
 
 TARLIB_INTERNAL = 1
 .include "tarlib.inc"
 
-.import popax
 .import tar_mkdir_p
 
-.export _untar
 .export tar_extract
-.export tar_archive
-.export tar_destdir
 
 ;----------------------------------------------------------------------
 ; Constants
@@ -51,112 +54,156 @@ HDR_NAME        = 0                 ; 100 bytes
 HDR_SIZE        = 124               ; 12 bytes, octal
 HDR_TYPE        = 156               ; '0' or \0 : file, '5' : directory
 HDR_MAGIC       = 257               ; "ustar"
-HDR_PREFIX      = 345               ; 155 bytes (long names, not supported)
+HDR_PREFIX      = 345               ; Prefix of long names
 
 BLOCK_SIZE      = 512
 
 ;----------------------------------------------------------------------
-; Variables
+; Block allocated by tar_extract
 ;----------------------------------------------------------------------
-.segment "DATA"
-tar_archive:    .addr   $0000       ; Ptr to the name of the archive
-tar_destdir:    .addr   $0000       ; Ptr to the destination directory ($0000 : cwd)
+; 0 : header / data block (BLOCK_SIZE bytes), ptr : buf
+; Then, ptr : mem
+M_PATH          = 0                 ; Path of the current entry. Must be 0 : (mem) = path
+M_BASE          = MAX_PATH          ; Absolute destination directory
+M_LASTDIR       = 2*MAX_PATH        ; Last directory created (avoid closing the archive)
+M_RESULT        = 3*MAX_PATH
+BLOCK_LENGTH    = BLOCK_SIZE + M_RESULT + 1
 
-; In DATA and not in BSS : Orix only allocates the size of the file + 256 bytes, so a big BSS is
-; outside of the memory of the program and the kernel writes its own mallocs (file pointers) in it
-.segment "DATA"
-buf:            .res    BLOCK_SIZE  ; Header / data block
-path:           .res    MAX_PATH    ; Path of the current entry (work buffer)
-base:           .res    MAX_PATH    ; Absolute destination directory
-lastdir:        .res    MAX_PATH    ; Last directory created (avoid closing the archive)
-afd:            .res    2           ; Archive fd
-afd_open:       .res    1           ; $00 : archive closed
-ofd:            .res    2           ; Extracted file fd
-apos:           .res    4           ; Position in the archive
-opos:           .res    4           ; Position in the extracted file
-remain:         .res    4           ; Bytes of the current entry still to read
-nbytes:         .res    2           ; Bytes to write for the current block
-flags:          .res    1
-result:         .res    1
-ofd_open:       .res    1           ; $00 : ofd closed
-slashpos:       .res    1           ; Position of the last '/' in path
+;----------------------------------------------------------------------
+; Zero page. ptr1 and tmp1 are modified by tar_mkdir_p : only used inside the routines
+;----------------------------------------------------------------------
+remain          := c_sp             ; 4 bytes, with sreg : bytes of the current entry still to read
+apos            := regsave          ; 4 bytes : position in the archive
+opos            := regbank          ; 4 bytes : position in the extracted file
+nbytes          := regbank+4        ; 2 bytes : bytes to write for the current block
+buf             := ptr3
+mem             := ptr4
+length          := tmp1             ; Length of path
+afd             := tmp2             ; Archive, 0 : closed (the first fd of the kernel is 3)
+ofd             := tmp3             ; Extracted file, 0 : closed
+flags           := tmp4
+
+.assert sreg = c_sp+2, lderror, "remain : sreg must follow c_sp"
+
+; fseek with a fd of 1 byte and a position in zero page
+.macro seek_fd fd, position
+    lda     position+2
+    sta     RESB
+    lda     position+3
+    sta     RESB+1
+    lda     fd
+    sta     RES
+    lda     #$00
+    sta     RES+1
+    lda     position
+    ldy     position+1
+    ldx     #SEEK_SET
+    .byte   $00, XFSEEK
+.endmacro
 
 .segment "RODATA"
 magic:          .byte   "ustar"
+MAGIC_LENGTH    = * - magic
 str_exists:     .asciiz " : exists, skipped"
 
 .segment "CODE"
 
 ;----------------------------------------------------------------------
-; C entry point
-; unsigned char __fastcall__ untar(const char *tarfile, const char *destdir, unsigned char flags);
-;----------------------------------------------------------------------
-.proc _untar
-    pha                             ; flags
-    jsr     popax                   ; destdir
-    sta     tar_destdir
-    stx     tar_destdir+1
-    jsr     popax                   ; tarfile
-    sta     tar_archive
-    stx     tar_archive+1
-    pla
-    ; Fall through
-.endproc
-
-;----------------------------------------------------------------------
 ; Asm entry point
-; In : A = flags, tar_archive, tar_destdir
+; In : A = flags, tar_archive (ptr2), tar_destdir (ptr1)
 ; Out: A = result, X = 0, Z=1 if TAR_OK
 ;----------------------------------------------------------------------
 .proc tar_extract
     sta     flags
 
+    lda     c_sp
+    pha
+    lda     c_sp+1
+    pha
+    ldx     #regbanksize-1
+@save:
+    lda     regbank,x
+    pha
+    dex
+    bpl     @save
+
+    malloc  BLOCK_LENGTH
+    cpy     #$00
+    bne     @allocated
+    lda     #TAR_ERR_MEMORY
+    bne     @restore                ; Always
+
+@allocated:
+    sta     buf
+    sty     buf+1
+    sta     mem
+    iny
+    iny                             ; + BLOCK_SIZE
+    sty     mem+1
+
+    jsr     extract
+    pha
+    lda     buf
+    ldy     buf+1
+    .byte   $00, XFREE
+    pla
+
+@restore:
+    tay
+    ldx     #$00
+@load:
+    pla
+    sta     regbank,x
+    inx
+    cpx     #regbanksize
+    bne     @load
+    pla
+    sta     c_sp+1
+    pla
+    sta     c_sp
+    ldx     #$00
+    tya                             ; Z
+    rts
+.endproc
+
+;----------------------------------------------------------------------
+; Out: A = result
+;----------------------------------------------------------------------
+.proc extract
     lda     #TAR_OK
-    sta     result
-    sta     ofd_open
-    sta     afd_open
-    sta     apos
-    sta     apos+1
-    sta     apos+2
-    sta     apos+3
+    ldy     #M_RESULT
+    sta     (mem),y
+    sta     ofd
+    sta     afd
+    ldx     #$03
+@clear:
+    sta     apos,x
+    dex
+    bpl     @clear
 
     ; Absolute destination directory -> base
     jsr     build_base
     bcc     @base_ok
     lda     #TAR_ERR_PATH
-    bne     return
+    rts
 
 @base_ok:
     ; Check that the archive exists before creating anything
     jsr     archive_open
     bcc     @archive_ok
     lda     #TAR_ERR_OPEN
-    bne     return
+    rts
 @archive_ok:
     jsr     archive_close
 
-    ; Create the destination if needed (the archive must be closed)
-    lda     #<base
-    ldy     #>base
-    jsr     tar_mkdir_p
+    ; Create the destination if needed (the archive must be closed). path is still equal to base
+    jsr     make_path
     bcc     @mkdir_ok
     lda     #TAR_ERR_MKDIR
-    bne     return
-
-@mkdir_ok:
-    ldx     #$FF
-@copy:
-    inx
-    lda     base,x
-    sta     lastdir,x
-    bne     @copy
-
-    beq     next_entry              ; Always
-
-return:
-    ldx     #$00
-    cmp     #$00
     rts
+@mkdir_ok:
+    lda     #M_LASTDIR
+    jsr     copy_path
 
 next_entry:
     jsr     archive_ready
@@ -171,37 +218,41 @@ next_entry:
     jmp     error_format            ; Truncated header : not a tar file
 
 @read_ok:
-    lda     buf+HDR_NAME
+    ldy     #HDR_NAME
+    lda     (buf),y
     beq     end                     ; Empty block : end of the archive
 
-    ; Check the magic
-    ldx     #.sizeof(magic)-1
+    ; Check the magic and the prefix : second half of the header
+    inc     buf+1
+    ldy     #<HDR_PREFIX
+    lda     (buf),y
+    sta     tmp1
+    ldx     #MAGIC_LENGTH-1
+    ldy     #<HDR_MAGIC+MAGIC_LENGTH-1
 @magic:
-    lda     buf+HDR_MAGIC,x
+    lda     (buf),y
     cmp     magic,x
-    beq     @magic_next
-    jmp     error_format
-@magic_next:
+    bne     @magic_end
+    dey
     dex
     bpl     @magic
-
-    jsr     get_size
+@magic_end:
+    dec     buf+1
+    txa
+    bpl     error_format            ; Stopped before the end
 
     ; Long names (prefix) are not supported
-    lda     buf+HDR_PREFIX
-    beq     @no_prefix
-    jmp     error_path
-@no_prefix:
+    lda     tmp1
+    bne     error_path
 
+    jsr     get_size
     jsr     build_path
-    bcc     @path_ok
-    jmp     error_path
-@path_ok:
-    ; X = 0 : the entry is the destination itself ("./"), ignore it
-    cpx     #$00
+    bcs     error_path
+    ; The entry is the destination itself ("./") : ignore it
     beq     skip_entry
 
-    lda     buf+HDR_TYPE
+    ldy     #HDR_TYPE
+    lda     (buf),y
     beq     entry_file
     cmp     #'0'
     beq     entry_file
@@ -211,46 +262,66 @@ next_entry:
 skip_entry:
     jsr     skip_data
     bcc     next_entry
-    jmp     error_read
+    bcs     error_read              ; Always
 
 end:
     jsr     archive_close
-    lda     result
-    jmp     return
+    ldy     #M_RESULT
+    lda     (mem),y
+    rts
+
+;----------------------------------------------------------------------
+; Errors : close the files and return the code
+;----------------------------------------------------------------------
+error_format:
+    lda     #TAR_ERR_FORMAT
+    bne     return_error
+
+error_path:
+    lda     #TAR_ERR_PATH
+    bne     return_error
+
+error_read:
+    lda     #TAR_ERR_READ
+
+return_error:
+    pha
+    jsr     ofd_close
+    jsr     archive_close
+    pla
+    rts
 
 ;----------------------------------------------------------------------
 entry_dir:
     jsr     verbose
     jsr     ensure_dir
     bcc     skip_entry              ; Skip the data (size is 0 for a directory)
-    jmp     return_error
+    bcs     return_error            ; Always
 
 ;----------------------------------------------------------------------
 entry_file:
     jsr     verbose
 
     ; Create the parent directory : cut path at the last '/'
-    ldx     #$FF
-@strlen:
-    inx
-    lda     path,x
-    bne     @strlen
+    ldy     length
 @find_slash:
-    dex                             ; path[0] is '/' : always found
-    lda     path,x
+    dey                             ; path[0] is '/' : always found
+    lda     (mem),y
     cmp     #'/'
     bne     @find_slash
-    stx     slashpos
-    cpx     #$00
+    tya
     beq     @parent_ok              ; Parent is "/"
+    pha
     lda     #$00
-    sta     path,x
+    sta     (mem),y
     jsr     ensure_dir
-    ldx     slashpos
+    tax
+    pla
+    tay
     lda     #'/'
-    sta     path,x
-    bcc     @parent_ok
-    jmp     return_error
+    sta     (mem),y
+    txa
+    bcs     return_error
 
 @parent_ok:
     ; From here the archive is closed : see the note at the top of the file
@@ -259,13 +330,13 @@ entry_file:
     ; Open or create the file, then read one byte to know if it had a content
     ; (an existing empty file is handled like a new one, nothing is lost).
     ; O_CREAT : this fopen does not fail when the file is missing.
-    fopen   path, O_CREAT|O_RDONLY
-    jsr     set_ofd
+    ldy     #O_CREAT|O_RDONLY
+    jsr     ofd_open
     bcs     @create_error
-    fread   buf, 1, 1, ofd
-    sta     nbytes
+    fread   (buf), 1, 1, ofd
+    pha
     jsr     ofd_close
-    lda     nbytes
+    pla
     beq     @created
 
     lda     flags
@@ -274,7 +345,8 @@ entry_file:
 
     ; Keep the old file
     lda     #TAR_WARN_EXISTS
-    sta     result
+    ldy     #M_RESULT
+    sta     (mem),y
     lda     flags
     and     #TAR_VERBOSE
     beq     @skip
@@ -284,14 +356,13 @@ entry_file:
     jmp     skip_entry
 
 @overwrite:
-    unlink  path
-
-    fopen   path, O_CREAT|O_WRONLY
-    jsr     set_ofd
+    unlink  (mem)
+    ldy     #O_CREAT|O_WRONLY
+    jsr     ofd_open
     bcc     @recreated
 @create_error:
     lda     #TAR_ERR_CREATE
-    jmp     return_error
+    jne     return_error            ; Always
 @recreated:
     jsr     ofd_close
 
@@ -303,54 +374,45 @@ entry_file:
     sta     opos+3
 
 @copy_loop:
-    lda     remain
-    ora     remain+1
-    ora     remain+2
-    ora     remain+3
+    jsr     test_remain
     bne     @copy_block
     jmp     next_entry
 
 @copy_block:
     jsr     archive_ready
-    bcc     @copy_read
-    jmp     return_error
-@copy_read:
+    bcs     @return_error
     jsr     read_block
-    bcc     @copy_read_ok
-    jmp     error_read
-
-@copy_read_ok:
+    lda     #TAR_ERR_READ
+    bcs     @return_error
     jsr     archive_close
 
     ; nbytes = min(remain, 512)
-    lda     remain+3
-    ora     remain+2
-    bne     @full_block
-    lda     remain+1
-    cmp     #>BLOCK_SIZE
-    bcs     @full_block             ; remain >= 512
-    sta     nbytes+1
-    lda     remain
-    sta     nbytes
-    jmp     @write
-
-@full_block:
     lda     #<BLOCK_SIZE
-    sta     nbytes
-    lda     #>BLOCK_SIZE
-    sta     nbytes+1
+    ldx     #>BLOCK_SIZE
+    ldy     remain+3
+    bne     @write
+    ldy     remain+2
+    bne     @write
+    cpx     remain+1
+    bcc     @write
+    beq     @write                  ; remain >= 512
+    lda     remain
+    ldx     remain+1
 
 @write:
+    sta     nbytes
+    stx     nbytes+1
+
     ; Append the block
-    fopen   path, O_WRONLY
-    jsr     set_ofd
+    ldy     #O_WRONLY
+    jsr     ofd_open
     bcs     @write_error
 
-    fseek   ofd, opos, #SEEK_SET
-    cmp     #$00                    ; EOK
+    seek_fd ofd, opos
+    cmp     #$00                    ; Low byte of the position : multiple of 512
     bne     @write_error
 
-    fwrite  buf, (nbytes), 1, ofd
+    fwrite  (buf), (nbytes), 1, ofd
     cmp     nbytes
     bne     @write_error
     cpx     nbytes+1
@@ -358,6 +420,7 @@ entry_file:
 
 @write_error:
     lda     #TAR_ERR_WRITE
+@return_error:
     jmp     return_error
 
 @written:
@@ -385,52 +448,27 @@ entry_file:
     lda     remain+1
     sbc     nbytes+1
     sta     remain+1
+    jcs     @copy_loop
     lda     remain+2
-    sbc     #$00
-    sta     remain+2
-    lda     remain+3
-    sbc     #$00
-    sta     remain+3
+    bne     @low
+    dec     remain+3
+@low:
+    dec     remain+2
     jmp     @copy_loop
-
-;----------------------------------------------------------------------
-; Errors : close the files and return the code
-;----------------------------------------------------------------------
-error_format:
-    lda     #TAR_ERR_FORMAT
-    bne     return_error
-
-error_path:
-    lda     #TAR_ERR_PATH
-    bne     return_error
-
-error_read:
-    lda     #TAR_ERR_READ
-
-return_error:
-    sta     result
-    jsr     ofd_close
-    jsr     archive_close
-    lda     result
-    jmp     return
 .endproc
 
 ;----------------------------------------------------------------------
-; Store the result of fopen in ofd
-; In : AX = result of fopen
+; Open path
+; In : Y = mode
 ; Out: C=0 Ok, C=1 fopen failed
 ;----------------------------------------------------------------------
-.proc set_ofd
-    cmp     #$FF
-    bne     @ok
-    cpx     #$FF
-    beq     @end                    ; C=1
-@ok:
+.proc ofd_open
+    lda     mem
+    ldx     mem+1
+    .byte   $00, XOPEN
+    cpx     #$FF                    ; C=1 if X = $FF, the high byte of a fd is 0
+    bcs     @end
     sta     ofd
-    stx     ofd+1
-    lda     #$01
-    sta     ofd_open
-    clc
 @end:
     rts
 .endproc
@@ -439,11 +477,25 @@ return_error:
 ; Close the extracted file if it's open
 ;----------------------------------------------------------------------
 .proc ofd_close
-    lda     ofd_open
+    ldx     #ofd
+    bne     close_fd                ; Always
+.endproc
+
+;----------------------------------------------------------------------
+; Close the archive if it's open
+;----------------------------------------------------------------------
+.proc archive_close
+    ldx     #afd
+    ; Fall through
+.endproc
+
+; X = address of the fd in zero page
+.proc close_fd
+    lda     $00,x
     beq     @end
-    fclose  (ofd)
-    lda     #$00
-    sta     ofd_open
+    ldy     #$00
+    sty     $00,x
+    .byte   $00, XCLOSE
 @end:
     rts
 .endproc
@@ -455,7 +507,7 @@ return_error:
     lda     flags
     and     #TAR_VERBOSE
     beq     @end
-    print   path
+    print   (mem)
     crlf
 @end:
     rts
@@ -467,30 +519,9 @@ return_error:
 ;----------------------------------------------------------------------
 .proc archive_open
     fopen   (tar_archive), O_RDONLY
+    cpx     #$FF                    ; C=1 if X = $FF
+    bcs     @end
     sta     afd
-    stx     afd+1
-    cmp     #$FF
-    bne     @ok
-    cpx     #$FF
-    bne     @ok
-    sec
-    rts
-@ok:
-    lda     #$01
-    sta     afd_open
-    clc
-    rts
-.endproc
-
-;----------------------------------------------------------------------
-; Close the archive if it's open
-;----------------------------------------------------------------------
-.proc archive_close
-    lda     afd_open
-    beq     @end
-    fclose  (afd)
-    lda     #$00
-    sta     afd_open
 @end:
     rts
 .endproc
@@ -500,14 +531,13 @@ return_error:
 ; Out: C=0 Ok, C=1 error (A = error code)
 ;----------------------------------------------------------------------
 .proc archive_ready
-    lda     afd_open
-    bne     @ok
+    lda     afd
+    clc
+    bne     return
     jsr     archive_open
     bcc     seek
     lda     #TAR_ERR_OPEN
-    rts
-@ok:
-    clc
+return:
     rts
 .endproc
 
@@ -516,14 +546,9 @@ return_error:
 ; Out: C=0 Ok, C=1 error (A = error code)
 ;----------------------------------------------------------------------
 .proc seek
-    fseek   afd, apos, #SEEK_SET
-    cmp     #$00                    ; EOK
-    bne     @error
-    clc
-    rts
-@error:
+    seek_fd afd, apos
+    cmp     #$01                    ; Low byte of the position : 0. C=0 if A = 0
     lda     #TAR_ERR_READ
-    sec
     rts
 .endproc
 
@@ -533,7 +558,7 @@ return_error:
 ;      C=1 : error, X = 0 if nothing was read
 ;----------------------------------------------------------------------
 .proc read_block
-    fread   buf, BLOCK_SIZE, 1, afd
+    fread   (buf), BLOCK_SIZE, 1, afd
     cmp     #<BLOCK_SIZE
     bne     @error
     cpx     #>BLOCK_SIZE
@@ -561,56 +586,54 @@ return_error:
 .endproc
 
 ;----------------------------------------------------------------------
-; Skip the data of the current entry : apos += round_up(remain, 512)
-; Out: C=0 Ok, C=1 error
+; Z=1 if remain = 0
 ;----------------------------------------------------------------------
-.proc skip_data
+.proc test_remain
     lda     remain
     ora     remain+1
     ora     remain+2
     ora     remain+3
+    rts
+.endproc
+
+;----------------------------------------------------------------------
+; Skip the data of the current entry : apos += round_up(remain, 512)
+; Out: C=0 Ok, C=1 error
+;----------------------------------------------------------------------
+.proc skip_data
+    jsr     test_remain
+    clc
     beq     @end                    ; Nothing to skip
 
-    ; remain += 511
-    clc
+    ; remain += 511, rounded down to a multiple of 512
     lda     remain
     adc     #<(BLOCK_SIZE-1)
     lda     remain+1
     adc     #>(BLOCK_SIZE-1)
-    and     #$FE                    ; Round down to a multiple of 512
-    sta     tmp1
-    lda     remain+2
-    adc     #$00
-    sta     tmp2
-    lda     remain+3
-    adc     #$00
-    sta     tmp3
+    and     #$FE                    ; C is kept
+    sta     remain+1
+    bcc     @add
+    inc     remain+2
+    bne     @add
+    inc     remain+3
 
-    ; apos += remain
+@add:
     clc
     lda     apos+1
-    adc     tmp1
+    adc     remain+1
     sta     apos+1
     lda     apos+2
-    adc     tmp2
+    adc     remain+2
     sta     apos+2
     lda     apos+3
-    adc     tmp3
+    adc     remain+3
     sta     apos+3
 
-    lda     #$00
-    sta     remain
-    sta     remain+1
-    sta     remain+2
-    sta     remain+3
-
     ; If the archive is closed, archive_ready will do the seek
-    lda     afd_open
-    beq     @end
-    jmp     seek
-
-@end:
+    lda     afd
+    jne     seek
     clc
+@end:
     rts
 .endproc
 
@@ -624,15 +647,15 @@ return_error:
     sta     remain+2
     sta     remain+3
 
-    ldy     #$00
+    ldy     #HDR_SIZE
 @loop:
-    lda     buf+HDR_SIZE,y
+    lda     (buf),y
     cmp     #' '
     beq     @next                   ; Leading spaces (old tar)
     sec
     sbc     #'0'
     cmp     #$08
-    bcs     @end                    ; \0, ' ' or not a digit : end
+    bcs     @end                    ; \0 or not a digit : end
     sta     tmp1
 
     ldx     #$03
@@ -650,10 +673,44 @@ return_error:
 
 @next:
     iny
-    cpy     #12
+    cpy     #HDR_SIZE+12
     bne     @loop
 @end:
     rts
+.endproc
+
+;----------------------------------------------------------------------
+; ptr1 = mem + A
+;----------------------------------------------------------------------
+.proc point
+    clc
+    adc     mem
+    sta     ptr1
+    lda     mem+1
+    adc     #$00
+    sta     ptr1+1
+    rts
+.endproc
+
+;----------------------------------------------------------------------
+; Copy path at mem + A
+;----------------------------------------------------------------------
+.proc copy_path
+    jsr     point
+    ldy     #$FF
+@copy:
+    iny
+    lda     (mem),y
+    sta     (ptr1),y
+    bne     @copy
+    rts
+.endproc
+
+; mkdir -p path. C=1 : error
+.proc make_path
+    lda     mem
+    ldy     mem+1
+    jmp     tar_mkdir_p
 .endproc
 
 ;----------------------------------------------------------------------
@@ -664,11 +721,13 @@ return_error:
 ;----------------------------------------------------------------------
 .proc ensure_dir
     ; Same as lastdir ?
-    ldx     #$FF
+    lda     #M_LASTDIR
+    jsr     point
+    ldy     #$FF
 @cmp:
-    inx
-    lda     path,x
-    cmp     lastdir,x
+    iny
+    lda     (mem),y
+    cmp     (ptr1),y
     bne     @create
     cmp     #$00
     bne     @cmp
@@ -677,211 +736,201 @@ return_error:
 
 @create:
     jsr     archive_close
-
-    lda     #<path
-    ldy     #>path
-    jsr     tar_mkdir_p
-    bcs     @error
-
-    ldx     #$FF
-@copy:
-    inx
-    lda     path,x
-    sta     lastdir,x
-    bne     @copy
-
-    clc
-    rts
-
-@error:
+    jsr     make_path
     lda     #TAR_ERR_MKDIR
-    sec
+    bcs     @end
+    lda     #M_LASTDIR
+    jsr     copy_path
+    clc
+@end:
     rts
 .endproc
 
 ;----------------------------------------------------------------------
-; Append the string (ptr1),y to path at index X
-; In : ptr1, Y = index in the source, X = length of path
-; Out: C=0 Ok, X = new length ; C=1 path too long
+; Append the string (ptr1) to path at the position 'length'
+; Out: C=0 Ok, C=1 path too long
+; Modify : ptr1
 ;----------------------------------------------------------------------
 .proc append
-@loop:
+    ldy     #$00
     lda     (ptr1),y
-    sta     path,x
-    beq     @end
-    inx
-    cpx     #MAX_PATH
-    bcs     @end                    ; C=1 : too long
-    iny
-    bne     @loop
-    sec
-    rts
+    ldy     length
+    sta     (mem),y
+    cmp     #$00                    ; Z was modified by ldy
+    beq     @ok
+    inc     length
+    cpy     #MAX_PATH-1
+    beq     @end                    ; C=1 : too long
+    jsr     next_char
+    jmp     append
+@ok:
+    clc
 @end:
-    rts                             ; C=0 if \0 reached (cpx < MAX_PATH)
+    rts
+.endproc
+
+.proc next_char
+    inc     ptr1
+    bne     @end
+    inc     ptr1+1
+@end:
+    rts
 .endproc
 
 ;----------------------------------------------------------------------
-; Append a '/' to path at index X if path doesn't end with '/'
+; Append a '/' to path if path doesn't end with '/'
 ; Out: C=0 Ok, C=1 too long
 ;----------------------------------------------------------------------
 .proc append_slash
-    lda     #'/'
-    cpx     #$00
+    ldy     length
     beq     @add
-    cmp     path-1,x
+    dey
+    lda     (mem),y
+    cmp     #'/'
     beq     @ok
+    iny
 @add:
-    sta     path,x
-    inx
-    cpx     #MAX_PATH
-    bcs     @error
+    lda     #'/'
+    sta     (mem),y
+    iny
+    sty     length
+    cpy     #MAX_PATH
+    bcs     @end
     lda     #$00
-    sta     path,x
+    sta     (mem),y
 @ok:
     clc
-@error:
-    rts
-.endproc
-
-;----------------------------------------------------------------------
-; Remove the trailing '/' of path (length X), keep "/"
-; Out: X = new length
-;----------------------------------------------------------------------
-.proc strip_slash
-@loop:
-    cpx     #$02
-    bcc     @end
-    lda     path-1,x
-    cmp     #'/'
-    bne     @end
-    dex
-    lda     #$00
-    sta     path,x
-    beq     @loop
 @end:
     rts
 .endproc
 
 ;----------------------------------------------------------------------
-; Build the absolute destination directory in base
+; Remove the trailing '/' of path, keep "/"
+;----------------------------------------------------------------------
+.proc strip_slash
+@loop:
+    ldy     length
+    cpy     #$02
+    bcc     @end
+    dey
+    lda     (mem),y
+    cmp     #'/'
+    bne     @end
+    lda     #$00
+    sta     (mem),y
+    sty     length
+    beq     @loop                   ; Always
+@end:
+    rts
+.endproc
+
+;----------------------------------------------------------------------
+; Build the absolute destination directory in path and base
 ; Out: C=0 Ok, C=1 path too long
 ;----------------------------------------------------------------------
 .proc build_base
-    ldx     #$00
-    stx     path
+    ldy     #$00
+    sty     length
 
+    ; tar_destdir is ptr1
     lda     tar_destdir
-    sta     ptr1
     ora     tar_destdir+1
     beq     @cwd
-    lda     tar_destdir+1
-    sta     ptr1+1
-
-    ldy     #$00
-    lda     (ptr1),y
+    lda     (tar_destdir),y
     beq     @cwd
     cmp     #'/'
     beq     @dest                   ; Absolute
 
     ; Relative : cwd + '/' + destdir
-    jsr     copy_cwd
-    bcs     @error
-    jsr     append_slash
-    bcs     @error
     lda     tar_destdir
-    sta     ptr1
+    pha
     lda     tar_destdir+1
+    pha
+    jsr     append_cwd
+    bcs     @slash_done
+    jsr     append_slash
+@slash_done:
+    pla
     sta     ptr1+1
+    pla
+    sta     ptr1
+    bcs     @error
 
 @dest:
-    ldy     #$00
     jsr     append
-    bcc     @done
+    jmp     @done
+@cwd:
+    jsr     append_cwd
+@done:
+    bcs     @error
+    jsr     strip_slash
+    lda     #M_BASE
+    jsr     copy_path
+    clc
 @error:
     rts
 
-@cwd:
-    jsr     copy_cwd
-    bcs     @error
-
-@done:
-    jsr     strip_slash
-
-    ldx     #$FF
-@copy:
-    inx
-    lda     path,x
-    sta     base,x
-    bne     @copy
-    clc
-    rts
-
-copy_cwd:
+append_cwd:
     getcwd  ptr1
-    ldx     #$00
-    ldy     #$00
     jmp     append
 .endproc
 
 ;----------------------------------------------------------------------
 ; Build the absolute path of the entry : base + '/' + name
 ; Leading "./" and '/' of the name are removed, trailing '/' too.
-; Out: C=0 Ok, X = number of chars of the name (0 : name is empty)
+; Out: C=0 Ok, Z=1 if the name is empty
 ;      C=1 path too long
 ;----------------------------------------------------------------------
 .proc build_path
-    ; path = base
-    ldx     #$FF
-@copy:
-    inx
-    lda     base,x
-    sta     path,x
-    bne     @copy
+    start   := opos                 ; Not used yet
 
+    ; path = base
+    lda     #M_BASE
+    jsr     point
+    lda     #$00
+    sta     length
+    jsr     append
     jsr     append_slash
     bcs     @error
-    stx     tmp3                    ; Length before the name
+    lda     length
+    sta     start                   ; Length before the name
 
     ; Skip leading "./" and "/"
-    ldy     #$00
+    lda     buf
+    sta     ptr1
+    lda     buf+1
+    sta     ptr1+1
 @skip:
-    lda     buf+HDR_NAME,y
+    ldy     #$00
+    lda     (ptr1),y
     cmp     #'/'
     beq     @skip_one
     cmp     #'.'
     bne     @name
-    lda     buf+HDR_NAME+1,y
+    iny
+    lda     (ptr1),y
+    beq     @skip_one               ; "." alone is skipped too
     cmp     #'/'
-    beq     @skip_two
-    cmp     #$00
     bne     @name                   ; ".xxx" is a name
-@skip_one:                          ; "." alone is skipped too
-    iny
-    bne     @skip
-@skip_two:
-    iny
-    iny
-    bne     @skip
+    jsr     next_char
+@skip_one:
+    jsr     next_char
+    jmp     @skip
 
 @name:
-    lda     #<buf
-    sta     ptr1
-    lda     #>buf
-    sta     ptr1+1
     jsr     append
     bcs     @error
-
     jsr     strip_slash
 
-    ; Length of the name
-    txa
-    sec
-    sbc     tmp3
-    bcs     @len
-    lda     #$00                    ; Name empty and the '/' was removed
-@len:
-    tax
+    ; Nothing after the base (or the '/' was removed) ?
+    lda     start
+    cmp     length
+    lda     #$00
+    bcs     @empty                  ; start >= length
+    lda     #$01
+@empty:
     clc
+    tax                             ; Z
 @error:
     rts
 .endproc

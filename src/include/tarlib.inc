@@ -18,11 +18,16 @@
 .ifndef TARLIB_INC
 TARLIB_INC = 1
 
+; The library can be in a ROM. It allocates 660 bytes (XMALLOC) and frees them.
+; Modify : sreg, regsave, ptr1-4 and tmp1-4 of cc65. c_sp and regbank are kept.
+
 .ifndef TARLIB_INTERNAL
     .import tar_extract
-    .import tar_archive
-    .import tar_destdir
 .endif
+
+.globalzp ptr1, ptr2                ; cc65
+tar_archive     := ptr2
+tar_destdir     := ptr1
 
 ; Flags
 TAR_OVERWRITE   = $01   ; Replace existing files (default : keep them and skip)
@@ -38,5 +43,6 @@ TAR_ERR_CREATE  = 5     ; Can not create a file
 TAR_ERR_WRITE   = 6     ; Write error (disk full ?)
 TAR_ERR_READ    = 7     ; Truncated archive or seek error
 TAR_WARN_EXISTS = 8     ; Extracted, but some existing files were skipped
+TAR_ERR_MEMORY  = 9     ; Out of memory
 
 .endif

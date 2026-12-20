@@ -35,6 +35,7 @@ Link with `tarlib.lib` : `cl65 -ttelestrat -I tarlib/src/include prog.c tarlib.l
 | `TAR_ERR_WRITE`   | 6     | Write error (disk full ?)                       |
 | `TAR_ERR_READ`    | 7     | Truncated archive or seek error                 |
 | `TAR_WARN_EXISTS` | 8     | Extracted, but existing files were skipped      |
+| `TAR_ERR_MEMORY`  | 9     | Not enough memory                               |
 
 ## Assembly
 
@@ -52,6 +53,19 @@ Link with `tarlib.lib` : `cl65 -ttelestrat -I tarlib/src/include prog.c tarlib.l
     lda     #TAR_VERBOSE
     jsr     tar_extract         ; A = result, Z=1 if TAR_OK
 ```
+
+`tar_archive` and `tar_destdir` are `ptr2` and `ptr1` of cc65 : write the second one last if you use
+`ptr1` to compute the first.
+
+## Memory
+
+Since the version 2027.1, the library has no variable of its own (no `DATA`, no `BSS`) :
+
+- It can be linked in a ROM, and several programs can use the same code.
+- It allocates 660 bytes with `XMALLOC` at the beginning of `untar`, and frees them at the end.
+- Its other variables are in the zero page of cc65 : `sreg`, `regsave`, `ptr1` to `ptr4` and `tmp1` to
+  `tmp4` are modified, the stack pointer and `regbank` are restored. An assembly program without
+  the cc65 runtime must export these symbols.
 
 ## Limits
 
